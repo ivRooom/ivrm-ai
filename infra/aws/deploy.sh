@@ -68,17 +68,33 @@ load_flag_parameter() {
   printf '%s' "$value"
 }
 
-# A database URL must be postgres:// and verify the server certificate against
-# the mounted CA. The query is checked parameter by parameter (a substring
-# match would accept e.g. application_name=sslmode=verify-full).
+# A database URL must be postgres:// and use one of two shapes:
+#  - direct: verify the server certificate against the mounted CA
+#    (sslmode=verify-full and sslrootcert=/etc/ivrm-ai/db-ca.crt, each exactly
+#    once). This is the only shape the migration URL may take.
+#  - relay (runtime URL only, selected by passing "allow-relay" as $3): the
+#    internal PgBouncer (ivrm-pg-relay-int) on the runtime-edge gateway or
+#    loopback, port 6433, sslmode=disable and no sslrootcert. The bouncer
+#    accepts plaintext on the container network only; the bouncer-to-database
+#    hop stays TLS with CA verification.
+# The query is checked parameter by parameter (a substring match would accept
+# e.g. application_name=sslmode=verify-full).
 check_database_url() {
   local query param sslmode="" sslrootcert="" sslmode_count=0 sslrootcert_count=0
+  local authority host_port relay=0
   case "$2" in
     postgres://* | postgresql://*) ;;
     *)
       echo "$1 must start with postgres:// or postgresql://" >&2
       return 1
       ;;
+  esac
+  authority="${2#*://}"
+  authority="${authority%%/*}"
+  authority="${authority%%\?*}"
+  host_port="${authority##*@}"
+  case "$host_port" in
+    172.18.0.1:6433 | 127.0.0.1:6433) relay=1 ;;
   esac
   case "$2" in
     *\?*) query="${2#*\?}" ;;
@@ -101,6 +117,21 @@ check_database_url() {
         ;;
     esac
   done
+  if [ "$relay" -eq 1 ]; then
+    if [ "${3:-}" != "allow-relay" ]; then
+      echo "$1 must not use the relay endpoint" >&2
+      return 1
+    fi
+    if [ "$sslmode_count" -ne 1 ] || [ "$sslmode" != "disable" ]; then
+      echo "$1 must use sslmode=disable exactly once with the relay endpoint" >&2
+      return 1
+    fi
+    if [ "$sslrootcert_count" -ne 0 ]; then
+      echo "$1 must not set sslrootcert with the relay endpoint" >&2
+      return 1
+    fi
+    return 0
+  fi
   if [ "$sslmode_count" -ne 1 ] || [ "$sslmode" != "verify-full" ]; then
     echo "$1 must use sslmode=verify-full exactly once" >&2
     return 1
@@ -109,8 +140,8 @@ check_database_url() {
     echo "$1 must set sslrootcert=/etc/ivrm-ai/db-ca.crt exactly once" >&2
     return 1
   fi
-}
 
+}
 prepare_database_ca() {
   local ca tmp
   ca="$(load_required_parameter "$DATABASE_CA_PARAMETER")"
@@ -146,7 +177,7 @@ prepare_migration_env() {
 prepare_runtime_env() {
   local database_url kill_switch tmp
   database_url="$(load_required_parameter "$DATABASE_URL_PARAMETER")"
-  check_database_url "database URL" "$database_url"
+  check_database_url "database URL" "$database_url" allow-relay
 
   kill_switch="$(load_flag_parameter "$KILL_SWITCH_PARAMETER")"
   if [ "$kill_switch" = "true" ]; then
